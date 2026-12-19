@@ -110,6 +110,21 @@ without a restart; `port`, `instance_name` and `country` need one.
 
 Either parent may only ever change **their own** account, in the page and in the API.
 
+### Single sign-on (optional)
+
+Besides the passwords, parents can sign in through any OpenID Connect provider, such as
+[Pocket ID](https://pocket-id.org) for passkeys. Create a client there with the callback URL
+`https://<your address>/oidc/callback`, then:
+
+```bash
+python3 server.py --setup-sso                    # provider, callback URL, client ID and secret
+python3 server.py --link-sso ID --role mum|dad   # let that account sign in as this parent
+python3 server.py --unlink-sso ID
+python3 server.py --list-sso
+```
+
+An account gets in only once its ID is linked to a parent. Until then, signing in shows the ID to link.
+
 ## Using it
 
 ![The day popup](example/day-popup.png)
