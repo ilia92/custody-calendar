@@ -217,6 +217,20 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.call(None, "/api/account", {"current_password": "pw-dad", "display_name": "X"},
                                    token=TOKEN)[0], 403)
 
+    def test_click_order_default_and_change(self):
+        me = self.call(self.mum, "/api/state")[1]["me"]
+        self.assertEqual(me["click_order"], ["both", "me", "other"])
+        status, res = self.call(self.mum, "/api/prefs", {"click_order": ["me", "other", "both"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["changed"], ["click_order"])
+        self.assertEqual(res["me"]["click_order"], ["me", "other", "both"])
+        with open(server.CONFIG_PATH) as f:
+            saved = json.load(f)["parents"]
+        self.assertEqual(saved["mum"]["click_order"], ["me", "other", "both"])
+        self.assertEqual(saved["dad"]["click_order"], ["both", "me", "other"])   # the other parent keeps theirs
+        self.assertEqual(self.call(self.mum, "/api/prefs", {"click_order": ["me", "me", "both"]})[0], 400)
+        self.assertEqual(self.call(self.mum, "/api/prefs", {"click_order": "me"})[0], 400)
+
     def test_days_range_read(self):
         self.day(self.mum, "2026-10-11", {"day": {"mum": True}})
         self.day(self.mum, "2026-10-20", {"day": {"mum": True}})

@@ -260,6 +260,8 @@ details.range summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
 .field input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px;
   font-family: inherit; font-size: 13px; }
+.field select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px;
+  font: inherit; background: var(--card, #fff); color: inherit; }
 .field input:focus { outline: 2px solid #c7d2fe; border-color: #a5b4fc; }
 .field .note { font-size: 11px; color: var(--muted); margin-top: 3px; }
 .acct-preview { font-family: 'Wedding', 'Segoe Script', 'Brush Script MT', cursive;
@@ -402,6 +404,13 @@ details.range summary { cursor: pointer; font-size: 13px; font-weight: 600; }
       <label for="acct-user">Username (for signing in)</label>
       <input id="acct-user" maxlength="32" autocapitalize="none" autocomplete="off">
       <div class="note">Small letters, digits, dot, dash and underscore.</div>
+    </div>
+
+    <div class="fieldset-t">CALENDAR CLICKS &mdash; saved straight away, no password needed</div>
+    <div class="field">
+      <label for="acct-order">Clicking a &#9728;&#65039;/<span class="moon">&#127769;</span> strip steps through</label>
+      <select id="acct-order"></select>
+      <div class="note">After the last step the strip goes back to nobody.</div>
     </div>
 
     <div class="fieldset-t">CHANGE PASSWORD &mdash; leave blank to keep the current one</div>
@@ -1023,12 +1032,11 @@ $("cal-grid").addEventListener("click", (ev) => {
     const g = slot.dataset.group;
     const me = S.me.role, them = other(me);
     const cur = rec[g];
-    // cycle: none -> me -> them -> both -> none
-    let next;
-    if (!cur.mum && !cur.dad) next = { [me]: true, [them]: false };
-    else if (cur[me] && !cur[them]) next = { [me]: false, [them]: true };
-    else if (!cur[me] && cur[them]) next = { mum: true, dad: true };
-    else next = { mum: false, dad: false };
+    // cycle: none -> the three steps in this parent's chosen order -> none
+    const steps = ["none"].concat(clickOrder());
+    const now = cur.mum && cur.dad ? "both" : cur[me] ? "me" : cur[them] ? "other" : "none";
+    const step = steps[(steps.indexOf(now) + 1) % steps.length];
+    const next = { [me]: step === "both" || step === "me", [them]: step === "both" || step === "other" };
     const ch = {}; ch[g] = next;
     push(key, ch);
     return;
@@ -1119,7 +1127,36 @@ $("scope").addEventListener("click", (ev) => {
 ["range-from", "range-to"].forEach((id) => $(id).addEventListener("change", renderStats));
 
 /* ---------- account ---------- */
+const CLICK_STEPS = ["both", "me", "other"];
+function clickOrder() {
+  const o = S.me.click_order;
+  return Array.isArray(o) && o.length === 3 && CLICK_STEPS.every((x) => o.includes(x)) ? o : CLICK_STEPS;
+}
+function fillOrderSelect() {
+  const sel = $("acct-order"), them = nameOf(other(S.me.role));
+  const word = { both: "both", me: "me", other: them };
+  const perms = [];
+  for (const a of CLICK_STEPS) for (const b of CLICK_STEPS) for (const c of CLICK_STEPS)
+    if (a !== b && b !== c && a !== c) perms.push([a, b, c]);
+  sel.innerHTML = "";
+  for (const p of perms) {
+    const o = document.createElement("option");
+    o.value = p.join(",");
+    o.textContent = p.map((x) => word[x]).join(" → ") + (p.join(",") === "both,me,other" ? "  (default)" : "");
+    sel.appendChild(o);
+  }
+  sel.value = clickOrder().join(",");
+}
+$("acct-order").addEventListener("change", async () => {
+  const sel = $("acct-order"), was = clickOrder().join(",");
+  try {
+    const res = await api("/api/prefs", { click_order: sel.value.split(",") });
+    S.me = res.me;
+    flash("click order saved", "ok");
+  } catch (e) { sel.value = was; flash(e.message || "could not save", "bad"); }
+});
 function openAccount() {
+  fillOrderSelect();
   $("acct-sub").textContent = "You are signed in as " + S.me.role + ". Each of you edits only their own account.";
   $("acct-name").value = S.me.display_name;
   $("acct-user").value = S.me.username;

@@ -81,7 +81,18 @@ def load_config():
         p["username"] = str(p.get("username") or role).strip().lower()
         p["display_name"] = str(p.get("display_name") or DEFAULTS[role]["display_name"])
         p["color"] = str(p.get("color") or DEFAULTS[role]["color"])
+        if not valid_click_order(p.get("click_order")):
+            p["click_order"] = list(DEFAULT_CLICK_ORDER)
     return cfg
+
+
+# the order a click on a day/night strip steps through, after "nobody" and before "nobody" again
+CLICK_ORDER_STEPS = ("both", "me", "other")
+DEFAULT_CLICK_ORDER = ("both", "me", "other")
+
+
+def valid_click_order(order):
+    return isinstance(order, list) and sorted(map(str, order)) == sorted(CLICK_ORDER_STEPS)
 
 
 _config_lock = threading.RLock()
@@ -212,6 +223,23 @@ def update_account(role, current_password, display_name=None, username=None, new
             p["password_hash"] = hash_password(new_password)
             p.pop("password", None)   # never keep the old plaintext next to a hash
             changed.append("password")
+        if changed:
+            save_config()
+        return changed
+
+
+def update_prefs(role, click_order=None):
+    """Personal settings that need no password. Returns what changed."""
+    with _config_lock:
+        p = CONFIG["parents"][role]
+        changed = []
+        if click_order is not None:
+            if not valid_click_order(click_order):
+                raise ApiError(400, "click_order must list both, me and other, each once.")
+            click_order = [str(x) for x in click_order]
+            if click_order != p.get("click_order"):
+                p["click_order"] = click_order
+                changed.append("click_order")
         if changed:
             save_config()
         return changed
@@ -736,6 +764,7 @@ API_ENDPOINTS = [
     "POST /api/v1/range                 apply a change set to a date range",
     "POST /api/v1/lock                  set or remove your own padlock",
     "POST /api/v1/account               change your own account (not with a token)",
+    "POST /api/v1/prefs                 your own settings, e.g. click_order",
     "GET  /api/v1/holidays?year=&refresh=1   holiday list",
 ]
 API_VERSION_RE = re.compile(r"^/api/(v\d+)(/.*)?$")
@@ -856,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
         role = sess["role"]
         p = CONFIG["parents"][role]
         return {"role": role, "username": p["username"], "display_name": p["display_name"],
-                "color": p["color"]}
+                "color": p["color"], "click_order": list(p["click_order"])}
 
     # -- GET --------------------------------------------------------------
     def do_HEAD(self):
@@ -1059,6 +1088,12 @@ class Handler(BaseHTTPRequestHandler):
                     print("[account] %s updated: %s" % (role, ", ".join(changed)))
                 return self._json(200, {"changed": changed, "parents": public_parents(),
                                         "me": self._me(sess)})
+
+            if path == "/api/prefs":
+                changed = update_prefs(role, payload.get("click_order"))
+                if changed:
+                    print("[prefs] %s updated: %s" % (role, ", ".join(changed)))
+                return self._json(200, {"changed": changed, "me": self._me(sess)})
 
             if path == "/api/lock":
                 iso = parse_date(payload.get("date"))

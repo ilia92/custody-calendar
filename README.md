@@ -92,7 +92,9 @@ You do not *create* users. The calendar is about two parents, so there are two f
 `mum` and `dad`. Filling one in is all "creating a user" means. Three ways:
 
 **1. From the page.** Click **⚙ my account**. Each parent can change their own display name,
-username and password, confirming with their current password. Passwords set here are stored as a
+username and password, confirming with their current password. The same window also sets the
+**click order**: what a click on a ☀️/🌙 strip steps through after "nobody" (default
+both → me → other). It is per parent and saved straight away, without a password. Passwords set here are stored as a
 SHA-256 hash and the plaintext is removed from `config.json`. You are not signed out by changing it.
 
 **2. From the command line:**
@@ -264,6 +266,7 @@ the same date, both are kept.
 | POST | `/api/v1/range` | apply one change set to a date range + weekday filter (locked days are skipped) |
 | POST | `/api/v1/lock` | set or remove your own padlock |
 | POST | `/api/v1/account` | change your own name, username or password (not with a token) |
+| POST | `/api/v1/prefs` | your own settings, no password: `{click_order: ["both","me","other"]}` (any order of the three) |
 | GET | `/api/v1/holidays?year=&refresh=1` | computed or refreshed holiday list |
 
 Every write answers with `rev`, the revision before it (`since`), and the resulting day(s).
