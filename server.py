@@ -7,9 +7,11 @@ https://github.com/ilia92/task-tree-planner
 Run:   python3 server.py [port]
 Help:  python3 server.py --help
 """
+import base64
 import collections
 import copy
 import hashlib
+import html
 import json
 import os
 import re
@@ -23,7 +25,7 @@ from datetime import date, datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
@@ -53,7 +55,8 @@ class ApiError(Exception):
 
 _MGMT_FLAGS = ("--help", "-h", "--hash-password", "--check-holidays",
                 "--refresh-holidays", "--set-user", "--list-users",
-                "--add-token", "--remove-token", "--list-tokens")
+                "--add-token", "--remove-token", "--list-tokens",
+                "--setup-sso", "--link-sso", "--unlink-sso", "--list-sso")
 
 
 # --------------------------------------------------------------------------- config
@@ -111,6 +114,7 @@ def save_config():
     global _config_mtime
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
+        os.chmod(tmp, 0o600)    # holds password hashes and the single sign-on secret
         json.dump(CONFIG, fh, ensure_ascii=False, indent=2)
         fh.flush()
         os.fsync(fh.fileno())
@@ -269,12 +273,12 @@ def get_session(token):
         return dict(sess)
 
 
-def session_token_from(headers):
+def session_token_from(headers, name=COOKIE_NAME):
     raw = headers.get("Cookie")
     if not raw:
         return None
     try:
-        return SimpleCookie(raw).get(COOKIE_NAME).value
+        return SimpleCookie(raw).get(name).value
     except Exception:
         return None
 
@@ -296,6 +300,107 @@ def session_from_bearer(headers):
                 and secrets.compare_digest(str(tok.get("hash", "")), digest):
             return {"role": tok["role"], "token": name}
     return None
+
+
+# --------------------------------------------------------------------------- single sign-on
+
+# Optional, next to the passwords: OpenID Connect authorization code flow with PKCE. config.json:
+#   "oidc": {"issuer": "https://id.example.com", "client_id": "...", "client_secret": "...",
+#            "redirect_uri": "https://custody.example.com/oidc/callback", "users": {"<sub>": "mum"|"dad"}}
+# An account gets in only if its ID ("sub") is linked to a parent. The ID never changes, unlike the
+# username or e-mail, which people may be able to edit at the login server.
+OIDC_COOKIE = COOKIE_NAME + "_sso"
+OIDC_PENDING_TTL = 600
+_oidc_pending = {}      # state -> {"exp", "nonce", "verifier"}
+_oidc_discovery = {}    # issuer -> (exp, document)
+
+
+class OidcError(Exception):
+    """Sign-in failed. The message is shown to the user, so it must not contain secrets."""
+
+
+def get_oidc():
+    """The single sign-on settings, or None if it is not set up."""
+    maybe_reload_config()
+    cfg = CONFIG.get("oidc") or {}
+    return cfg if all(cfg.get(k) for k in ("issuer", "client_id", "redirect_uri")) else None
+
+
+def _is_safe_url(url):
+    u = urlparse(url)
+    return u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))
+
+
+def _oidc_json(url, data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers=dict(
+        {"User-Agent": "CustodyCalendar/1.0", "Accept": "application/json"}, **(headers or {})))
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def oidc_discover(issuer):
+    exp, doc = _oidc_discovery.get(issuer, (0, None))
+    if time.time() < exp:
+        return doc
+    doc = _oidc_json(issuer.rstrip("/") + "/.well-known/openid-configuration")
+    if doc.get("issuer") != issuer:
+        raise OidcError("The login server reports a different address than the configured one.")
+    if not all(_is_safe_url(doc.get(k, "")) for k in ("authorization_endpoint", "token_endpoint")):
+        raise OidcError("The login server's addresses are not HTTPS.")
+    _oidc_discovery[issuer] = (time.time() + 3600, doc)
+    return doc
+
+
+def oidc_start(cfg):
+    """(state, address to send the browser to) for a new sign-in."""
+    doc = oidc_discover(cfg["issuer"])
+    now = time.time()
+    for key in [k for k, v in list(_oidc_pending.items()) if v["exp"] < now]:
+        _oidc_pending.pop(key, None)
+    if len(_oidc_pending) >= 1000:
+        raise OidcError("Too many sign-ins in progress. Try again in a few minutes.")
+    state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+    _oidc_pending[state] = {"exp": now + OIDC_PENDING_TTL, "nonce": nonce, "verifier": verifier}
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return state, doc["authorization_endpoint"] + "?" + urlencode({
+        "response_type": "code", "client_id": cfg["client_id"], "redirect_uri": cfg["redirect_uri"],
+        "scope": "openid profile", "state": state, "nonce": nonce,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+
+
+def oidc_finish(cfg, params, cookie_state):
+    """Check the login server's reply, trade the code for an ID token and return its claims."""
+    state = params.get("state", "")
+    # The cookie ties the reply to the browser that started, so nobody can be signed in by a forged link.
+    if not state or not cookie_state or not secrets.compare_digest(state.encode(), cookie_state.encode()):
+        raise OidcError("This sign-in was not started in this browser, or it expired.")
+    pending = _oidc_pending.pop(state, None)    # single use
+    if not pending or pending["exp"] < time.time():
+        raise OidcError("This sign-in expired.")
+    if params.get("iss", cfg["issuer"]) != cfg["issuer"]:
+        raise OidcError("The reply came from an unexpected login server.")
+    if params.get("error") or not params.get("code"):
+        raise OidcError("The login server did not approve the sign-in.")
+    headers = {}
+    if cfg.get("client_secret"):
+        pair = quote(cfg["client_id"], safe="") + ":" + quote(cfg["client_secret"], safe="")
+        headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
+    id_token = _oidc_json(oidc_discover(cfg["issuer"])["token_endpoint"], urlencode({
+        "grant_type": "authorization_code", "code": params["code"], "redirect_uri": cfg["redirect_uri"],
+        "client_id": cfg["client_id"], "code_verifier": pending["verifier"]}).encode(), headers)["id_token"]
+    # The token comes straight from the login server over TLS, so its signature need not be checked
+    # (OpenID Connect Core 3.1.3.7, point 6). Its contents must be.
+    payload = id_token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    aud = claims.get("aud")
+    aud = aud if isinstance(aud, list) else [aud]
+    if (claims.get("iss") != cfg["issuer"] or cfg["client_id"] not in aud
+            or (len(aud) > 1 and claims.get("azp") != cfg["client_id"])
+            or claims.get("exp", 0) < time.time() - 60
+            or not secrets.compare_digest(str(claims.get("nonce", "")).encode(), pending["nonce"].encode())
+            or not claims.get("sub")):
+        raise OidcError("The login server's reply is not valid.")
+    return claims
 
 
 # --------------------------------------------------------------------------- holidays
@@ -735,6 +840,8 @@ LOGIN_PAGE = """<!doctype html>
    background:linear-gradient(90deg,var(--mum),var(--dad)); }
  .err { margin-top:14px; padding:9px 11px; border-radius:9px; background:#fee2e2; color:#991b1b;
    font-size:13px; text-align:center }
+ .sso { display:block; margin-top:12px; padding:10px; border:1px solid #d1d5db; border-radius:10px;
+   color:#374151; font-size:15px; font-weight:600; text-align:center; text-decoration:none }
  .hearts { text-align:center; font-size:20px; margin-bottom:6px }
 </style></head><body>
 <form class="card" method="POST" action="/do-login">
@@ -745,6 +852,7 @@ LOGIN_PAGE = """<!doctype html>
   <label for="p">Password</label>
   <input id="p" name="password" type="password" autocomplete="current-password">
   <button type="submit">Sign in</button>
+  %(sso)s
   %(error)s
 </form></body></html>
 """
@@ -843,14 +951,43 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, val)
         self.end_headers()
 
-    def _login_page(self, error=""):
-        html = LOGIN_PAGE % {
+    def _login_page(self, error="", status=200, extra=None):
+        page = LOGIN_PAGE % {
             "title": INSTANCE,
             "mum_color": CONFIG["parents"]["mum"]["color"],
             "dad_color": CONFIG["parents"]["dad"]["color"],
             "error": '<div class="err">%s</div>' % error if error else "",
+            "sso": '<a class="sso" href="/oidc/login">Sign in with passkey</a>' if get_oidc() else "",
         }
-        self._send(200, html, "text/html; charset=utf-8")
+        self._send(status, page, "text/html; charset=utf-8", extra)
+
+    def _sso(self, path, query):
+        cfg = get_oidc()
+        if not cfg:
+            return self._send(404, "Not found")
+        secure = "; Secure" if cfg["redirect_uri"].startswith("https://") else ""
+
+        def state_cookie(value, max_age):    # Lax: it must survive the way back from the login server
+            return ("Set-Cookie", "%s=%s; Path=/oidc/; Max-Age=%d; HttpOnly; SameSite=Lax%s"
+                    % (OIDC_COOKIE, value, max_age, secure))
+
+        try:
+            if path == "/oidc/login":
+                state, url = oidc_start(cfg)
+                return self._redirect(url, [state_cookie(state, OIDC_PENDING_TTL)])
+            claims = oidc_finish(cfg, {k: v[0] for k, v in query.items()},
+                                 session_token_from(self.headers, OIDC_COOKIE))
+            role = cfg.get("users", {}).get(claims["sub"])
+            if role not in ROLES:
+                raise OidcError("Your account is not linked to a parent here. ID: %s" % claims["sub"])
+        except Exception as exc:
+            print("[auth] single sign-on failed: %r" % exc)
+            message = str(exc) if isinstance(exc, OidcError) else "The login server could not be reached."
+            return self._login_page(html.escape(message), 403, [state_cookie("", 0)])
+        print("[auth] single sign-on as %s" % role)
+        return self._redirect("/", [("Set-Cookie", "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict%s"
+                                     % (COOKIE_NAME, create_session(role), SESSION_TTL, secure)),
+                                    state_cookie("", 0)])
 
     def _session(self):
         return session_from_bearer(self.headers) or get_session(session_token_from(self.headers))
@@ -898,6 +1035,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/login":
             return self._login_page()
+        if path in ("/oidc/login", "/oidc/callback"):
+            return self._sso(path, query)
         if path in PUBLIC_FILES:
             return self._static(path)
 
@@ -1131,6 +1270,9 @@ HELP = """Custody Calendar - shared 50/50 custody planner
   python3 server.py --add-token NAME --role mum|dad   create an API token acting as that parent
   python3 server.py --remove-token NAME              revoke a token
   python3 server.py --list-tokens                    show token names and roles
+  python3 server.py --setup-sso                  set up passkey / single sign-on (OpenID Connect)
+  python3 server.py --link-sso ID --role mum|dad let a login-server account sign in as that parent
+  python3 server.py --unlink-sso ID | --list-sso
   python3 server.py --check-holidays [year]    print the computed holiday table
   python3 server.py --refresh-holidays [year]  re-fetch holidays from date.nager.at
 
@@ -1209,6 +1351,61 @@ def cmd_list_tokens():
         print("  %-24s acts as %s" % (name, tok.get("role", "?")))
 
 
+def cmd_setup_sso():
+    import getpass
+    old = CONFIG.get("oidc") or {}
+
+    def ask(label, key):
+        current = old.get(key, "")
+        return input("%s%s: " % (label, " [%s]" % current if current else "")).strip() or current
+
+    cfg = {"issuer": ask("Login server (https://id.example.com)", "issuer").rstrip("/"),
+           "redirect_uri": ask("Callback URL (https://<this app>/oidc/callback)", "redirect_uri"),
+           "client_id": ask("Client ID", "client_id"),
+           "client_secret": getpass.getpass("Client secret (hidden; Enter keeps the current one): ").strip()
+           or old.get("client_secret", ""),
+           "users": old.get("users", {})}
+    if not cfg["client_id"] or not _is_safe_url(cfg["issuer"]) or not _is_safe_url(cfg["redirect_uri"]):
+        sys.exit("Nothing saved: a client ID and https:// addresses are required.")
+    with _config_lock:
+        CONFIG["oidc"] = cfg
+        save_config()
+    print("Single sign-on saved. No restart needed.")
+
+
+def cmd_link_sso(args):
+    sub = args[0] if args and not args[0].startswith("--") else ""
+    role = args[args.index("--role") + 1] if "--role" in args and args.index("--role") + 1 < len(args) else ""
+    if not sub or role not in ROLES:
+        sys.exit("Usage: python3 server.py --link-sso ID --role mum|dad")
+    if not CONFIG.get("oidc"):
+        sys.exit("Single sign-on is not set up - run --setup-sso first.")
+    with _config_lock:
+        CONFIG["oidc"].setdefault("users", {})[sub] = role
+        save_config()
+    print("Account %s now signs in as %s." % (sub, role))
+
+
+def cmd_unlink_sso(sub):
+    with _config_lock:
+        if sub not in (CONFIG.get("oidc") or {}).get("users", {}):
+            sys.exit("Account %r is not linked." % sub)
+        del CONFIG["oidc"]["users"][sub]
+        save_config()
+    print("Account %s unlinked. Open sessions last until they expire or the server restarts." % sub)
+
+
+def cmd_list_sso():
+    cfg = CONFIG.get("oidc")
+    if not cfg:
+        print("Single sign-on is not set up.")
+        return
+    print("  Login server : %s\n  Client ID    : %s\n  Callback URL : %s"
+          % (cfg.get("issuer"), cfg.get("client_id"), cfg.get("redirect_uri")))
+    for sub, role in sorted(cfg.get("users", {}).items(), key=lambda kv: kv[1]):
+        print("  %s signs in as %s" % (sub, role))
+
+
 def cmd_check_holidays(year, refresh=False):
     holidays = get_holidays(year, refresh) if refresh else bg_holidays(year)
     names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -1252,6 +1449,18 @@ def main():
         return
     if args and args[0] == "--list-tokens":
         cmd_list_tokens()
+        return
+    if args and args[0] == "--setup-sso":
+        cmd_setup_sso()
+        return
+    if args and args[0] == "--link-sso":
+        cmd_link_sso(args[1:])
+        return
+    if args and args[0] == "--unlink-sso":
+        cmd_unlink_sso(args[1] if len(args) > 1 else "")
+        return
+    if args and args[0] == "--list-sso":
+        cmd_list_sso()
         return
     if args and args[0] in ("--check-holidays", "--refresh-holidays"):
         year = int(args[1]) if len(args) > 1 else date.today().year
